@@ -153,3 +153,75 @@ fn id_does_not_depend_on_the_time() {
     let b = lock.schedule(&target.address, &Symbol::new(&env, "set_fee"), &args);
     assert_eq!(a, b);
 }
+
+#[test]
+fn poc_f07_zero_delay_and_trailing_args_and_overflow_brick() {
+    let (env, lock, target, _council) = setup();
+    env.mock_all_auths();
+
+    // 1. Trailing junk args produce a distinct call ID for the same set_delay,
+    // bypassing AlreadyScheduled while apply_own ignores extra args.
+    let id1 = lock.schedule(
+        &lock.address,
+        &Symbol::new(&env, "set_delay"),
+        &vec![&env, 0u64.into_val(&env)],
+    );
+    let id2 = lock.schedule(
+        &lock.address,
+        &Symbol::new(&env, "set_delay"),
+        &vec![&env, 0u64.into_val(&env), 99u32.into_val(&env)],
+    );
+    assert_ne!(id1, id2);
+
+    // 2. Setting delay = 0 lets subsequent admin calls execute in the same ledger.
+    env.ledger().set_timestamp(1_000 + DELAY);
+    lock.execute(&id2);
+    assert_eq!(lock.delay(), 0);
+    let instant_id = lock.schedule(
+        &target.address,
+        &Symbol::new(&env, "set_fee"),
+        &vec![&env, 777i128.into_val(&env)],
+    );
+    lock.execute(&instant_id);
+    assert_eq!(target.fee(), 777);
+
+    // 3. Setting delay = u64::MAX succeeds, then permanently bricks schedule() via overflow.
+    let brick_id = lock.schedule(
+        &lock.address,
+        &Symbol::new(&env, "set_delay"),
+        &vec![&env, u64::MAX.into_val(&env)],
+    );
+    lock.execute(&brick_id);
+    assert_eq!(lock.delay(), u64::MAX);
+    let res = lock.try_schedule(
+        &lock.address,
+        &Symbol::new(&env, "set_delay"),
+        &vec![&env, 3_600u64.into_val(&env)],
+    );
+    assert!(res.is_err());
+}
+
+#[test]
+fn poc_f09_timelock_call_ttl_shorter_than_delay() {
+    use soroban_sdk::testutils::storage::Persistent as _;
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().set_timestamp(1_000);
+    let council = Address::generate(&env);
+    let thirty_days: u64 = 30 * 86_400;
+    let lock_id = env.register(Timelock, (council, thirty_days));
+    let lock = TimelockClient::new(&env, &lock_id);
+    let target = Address::generate(&env);
+
+    let id = lock.schedule(
+        &target,
+        &Symbol::new(&env, "set_fee"),
+        &vec![&env, 1i128.into_val(&env)],
+    );
+    let ttl = env.as_contract(&lock_id, || {
+        env.storage().persistent().get_ttl(&DataKey::Call(id))
+    });
+    // Call TTL is capped at 14 days even though the delay is 30 days.
+    assert_eq!(ttl, TTL_EXTEND_TO);
+    assert!(ttl < 30 * DAY_IN_LEDGERS);
+}

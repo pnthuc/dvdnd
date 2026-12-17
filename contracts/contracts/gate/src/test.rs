@@ -384,6 +384,57 @@ fn malformed_vk_rejected() {
     assert_err(client.try_set_vk(&vk), Error::MalformedVerifyingKey);
 }
 
+#[test]
+fn poc_f12_pre_reg_revoke_ineffective_past_now_and_degenerate_vk() {
+    let s = setup();
+    let e = &s.env;
+
+    // 1. Revoking an investor before verify_and_register has no effect:
+    // the credential leaf stays valid in the Merkle tree.
+    s.client.revoke(&s.investor);
+    assert!(!s.client.is_eligible(&s.investor));
+
+    // 2. A proof whose `now` is 600s in the past (e.g. a credential that expired
+    // up to 599s before the current ledger timestamp) still registers for 365 days.
+    e.ledger().set_timestamp(fx::NOW + TIME_TOLERANCE);
+    let until = register(&s).expect("proof with past now succeeds after pre-reg revoke");
+    assert_eq!(until, fx::NOW + ELIGIBILITY_PERIOD);
+    assert!(s.client.is_eligible(&s.investor));
+
+    // 3. check_vk only checks ic.len() == N_PUBLIC + 1; all-zero identity points
+    // are accepted by set_vk without error.
+    let zero_g1 = Bn254G1Affine::from_bytes(BytesN::from_array(e, &[0u8; 64]));
+    let zero_g2 = Bn254G2Affine::from_bytes(BytesN::from_array(e, &[0u8; 128]));
+    let mut ic = Vec::new(e);
+    for _ in 0..(N_PUBLIC + 1) {
+        ic.push_back(zero_g1.clone());
+    }
+    let degenerate_vk = VerifyingKey {
+        alpha: zero_g1,
+        beta: zero_g2.clone(),
+        gamma: zero_g2.clone(),
+        delta: zero_g2,
+        ic,
+    };
+    s.client.set_vk(&degenerate_vk);
+}
+
+#[test]
+fn poc_f09_gate_eligible_ttl_shorter_than_period() {
+    use soroban_sdk::testutils::storage::Persistent as _;
+    let s = setup();
+    register(&s).unwrap();
+    let ttl = s.env.as_contract(&s.client.address, || {
+        s.env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::Eligible(s.investor.clone()))
+    });
+    // Eligible entry TTL is 120 days while ELIGIBILITY_PERIOD is 365 days.
+    assert_eq!(ttl, PERSISTENT_BUMP);
+    assert!(ttl < 365 * DAY_IN_LEDGERS);
+}
+
 /// Cost measurement against the real optimized WASM (includes VM costs).
 /// Run after `stellar contract build --package gate`:
 ///   cargo test -p gate wasm_cost -- --ignored --nocapture

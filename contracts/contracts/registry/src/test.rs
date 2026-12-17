@@ -107,3 +107,40 @@ fn roles_are_separate_and_reassignable() {
     assert_eq!(env.auths()[0].0, admin);
     assert_eq!(reg.company(&id).status, Status::Suspended);
 }
+
+#[test]
+fn poc_f06_verifier_unsuspends_and_overwrites_agreement() {
+    let (env, reg, _admin) = setup();
+    let owner = Address::generate(&env);
+    let id = reg.register(
+        &owner,
+        &String::from_str(&env, "Andes Craft Brewing"),
+        &152,
+        &String::from_str(&env, "https://example.com/andes.json"),
+    );
+    reg.verify(&id, &BytesN::from_array(&env, &[1; 32]));
+    reg.sign_agreement(
+        &id,
+        &BytesN::from_array(&env, &[2; 32]),
+        &5_000,
+        &31_536_000,
+    );
+    assert_eq!(reg.company(&id).status, Status::Active);
+    assert_eq!(reg.company(&id).payout_bps, 5_000);
+
+    // Council suspends the company.
+    reg.suspend(&id);
+    assert_eq!(reg.company(&id).status, Status::Suspended);
+    assert_eq!(reg.owner_if_active(&id), None);
+
+    // Single-key verifier calls verify() again: bypasses council suspension
+    // (Suspended -> Verified) and lets owner re-sign with 1 bps (0.01%).
+    reg.verify(&id, &BytesN::from_array(&env, &[3; 32]));
+    assert_eq!(reg.company(&id).status, Status::Verified);
+
+    reg.sign_agreement(&id, &BytesN::from_array(&env, &[4; 32]), &1, &31_536_000);
+    let c = reg.company(&id);
+    assert_eq!(c.status, Status::Active);
+    assert_eq!(c.payout_bps, 1);
+    assert_eq!(reg.owner_if_active(&id), Some(owner));
+}
